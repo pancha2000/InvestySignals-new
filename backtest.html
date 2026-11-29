@@ -362,7 +362,7 @@ function renderResults(run) {
     const pf = s.profitFactor === Infinity ? '∞' : s.profitFactor.toFixed(2);
     document.getElementById('btStatGrid').innerHTML = [
         { label:'Total Trades', val: s.totalTrades, sub:`${s.wins}W / ${s.losses}L / ${s.timeouts}TO` },
-        { label:'Win Rate', val: s.winRate + '%', sub:'TP1/TP2/TP3 hit', cls: s.winRate >= 55 ? 'green' : s.winRate >= 45 ? 'gold' : 'red' },
+        { label:'Win Rate', val: s.winRate + '%', sub:'net R > 0 after fees', cls: s.winRate >= 55 ? 'green' : s.winRate >= 45 ? 'gold' : 'red' },
         { label:'Profit Factor', val: pf, sub:'Gross win / gross loss', cls: s.profitFactor >= 1.5 ? 'green' : s.profitFactor >= 1 ? 'gold' : 'red' },
         { label:'Total R', val: (s.totalR >= 0 ? '+' : '') + s.totalR.toFixed(1) + 'R', sub: `Avg ${(s.avgR >= 0 ? '+' : '') + s.avgR.toFixed(2)}R per trade`, cls: s.totalR >= 0 ? 'green' : 'red' },
         { label:'Max Drawdown', val: s.maxDrawdownR.toFixed(1) + 'R', sub:'Worst consecutive run', cls: s.maxDrawdownR > -5 ? 'gold' : 'red' },

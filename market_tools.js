@@ -229,11 +229,12 @@ function sanitizeCandles(klines) {
   const last = klines[klines.length - 1];
   const lastCloseTime = last && Number(last[6]);
   const closed = (lastCloseTime && lastCloseTime > Date.now()) ? klines.slice(0, -1) : klines;
-  if (closed.length < 10) return closed;
-  const closes = closed.map((k) => parseFloat(k[4])).sort((a, b) => a - b);
-  const median = closes[Math.floor(closes.length / 2)];
-  if (median <= 0) return closed;
-  return closed.filter((k) => Math.abs(parseFloat(k[4]) - median) / median < 0.3);
+  // FIX: removed the ">30% from window median" filter — it deleted VALID candles in trending markets
+  // (see server.js sanitizeCandles). Only structurally invalid rows are dropped now.
+  return closed.filter((k) => {
+    const h = parseFloat(k[2]), l = parseFloat(k[3]), c = parseFloat(k[4]);
+    return Number.isFinite(h) && Number.isFinite(l) && Number.isFinite(c) && c > 0 && h >= l;
+  });
 }
 
 /**
@@ -319,7 +320,7 @@ const TF_LIMITS = { '15m': 200, '1h': 300, '4h': 200, '1d': 250 };
 const indicators = {
   /** Exponential Moving Average. Returns the full EMA series. */
   ema(arr, n) {
-    if (arr.length < n) return arr.length ? [arr[arr.length - 1]] : [];
+    if (arr.length < n) return []; // FIX: was [lastValue] (fake EMA on short history)
     const k = 2 / (n + 1);
     let v = arr.slice(0, n).reduce((a, b) => a + b, 0) / n;
     const out = [v];
@@ -365,6 +366,7 @@ const indicators = {
 
   /** MACD(12,26,9) — returns macd line, signal line, histogram + previous histogram. */
   macd(closes) {
+    if (closes.length < 35) return { macd: 0, signal: 0, histogram: 0, prevHistogram: 0 };
     const e12 = indicators.ema(closes, 12), e26 = indicators.ema(closes, 26);
     const ml = e12.slice(e12.length - e26.length).map((v, i) => v - e26[i]);
     const s9 = indicators.ema(ml, 9);

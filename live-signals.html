@@ -549,6 +549,18 @@ async function loadServerData() {
   }
 }
 
+async function refreshTradesFromServer() {
+  if (!window._idToken || !_serverAvail) return;
+  try {
+    const [tr, bl] = await Promise.all([
+      fetch('/api/paper/trades', { headers: authHeader() }).then(r => r.json()),
+      fetch('/api/paper/balance', { headers: authHeader() }).then(r => r.json()),
+    ]);
+    if (tr.success) _tradesCache = tr.trades || [];
+    if (bl.success) _balanceCache = bl.balance;
+  } catch (_) {}
+}
+
 function getTrades() { return _tradesCache; }
 
 function saveTrades(trades) {
@@ -752,7 +764,7 @@ function buildTradeCard(trade) {
     const currentSL = tp1hit?(trade.currentSl||trade.entryPrice):trade.sl;
     if(price){
       // Live P&L on remaining position
-      const rem = tp1hit ? 0.5 : 1.0; // after TP1: 50% remains
+      const rem = tp1hit ? ((trade.remainingSize && (trade.size||trade.amount)) ? trade.remainingSize/(trade.size||trade.amount) : 0.7) : 1.0; // fraction still open after the TP1 partial close
       const livePnl = calcPnl(dir, trade.entryPrice, price, trade.size||trade.amount, trade.leverage, rem);
       const tp1PnlBanked = trade.tp1Pnl||0;
       pnl = livePnl+tp1PnlBanked;
@@ -777,7 +789,7 @@ function buildTradeCard(trade) {
           <span class="tc-dir ${dir==='LONG'?'long':'short'}">${dir==='LONG'?'▲ LONG':'▼ SHORT'}</span>
           <span class="tc-status ${badgeCls}">${badgeLabel}</span>
           ${tp1hit?'<span class="trailing-badge">🔒 SL → Entry</span>':''}
-          ${tp1hit?`<span class="partial-tag">50% closed @ TP1</span>`:''}
+          ${tp1hit?`<span class="partial-tag">30% closed @ TP1</span>`:''}
         </div>
         <div class="tc-actions">
           <button class="btn-tc-action monitor" onclick="openMonitor('${trade.id}')">📡 Monitor</button>
@@ -785,7 +797,7 @@ function buildTradeCard(trade) {
         </div>
       </div>
       ${tp1hit?`<div class="be-notice">🛡️ <strong>Break-Even Protection Active</strong> — SL moved to entry ${fmtP(trade.entryPrice)}. If stopped here = <strong style="color:var(--green)">WIN</strong> (TP1 already banked). Trailing SL is active.</div>`:''}
-      ${tp1hit&&trade.tp1Pnl?`<div class="tc-tp1-row"><span>🎯 TP1 banked: <span class="tp1-locked">${fmtUSD(trade.tp1Pnl)}</span></span><span style="font-family:var(--font-n);font-size:.7rem;color:var(--muted)">50% closed @ ${fmtP(trade.tp1HitPrice||trade.tp1)}</span></div>`:''}
+      ${tp1hit&&trade.tp1Pnl?`<div class="tc-tp1-row"><span>🎯 TP1 banked: <span class="tp1-locked">${fmtUSD(trade.tp1Pnl)}</span></span><span style="font-family:var(--font-n);font-size:.7rem;color:var(--muted)">30% closed @ ${fmtP(trade.tp1HitPrice||trade.tp1)}</span></div>`:''}
       <div class="tc-pnl-row">
         <div class="pnl-big">
           <div class="pnl-label">${tp1hit?'Total P&L (TP1 + live)':'Unrealised P&L'}</div>
@@ -892,14 +904,17 @@ async function fetchPricesNow() {
         if (sr?.price) livePrices[sym] = parseFloat(sr.price);
       } catch(_) {}
     }
-    checkPendingFills();
-    checkTpSl();
+    // FIX: the browser no longer runs its own TP/SL engine (it used ticker prices, mixed up PnL units and
+    // double-credited the balance next to the server engine). The server is the single source of truth.
+    await refreshTradesFromServer();
+    updateStats();
     if(currentTab==='open') renderTradeList();
   } catch(_) {}
 }
 
 /* ── Pending fills ──────────────────────────────────────────── */
 function checkPendingFills() {
+  return; // DISABLED — server engine (runTPSLCheck) handles fills
   const trades=getTrades(); let changed=false;
   const patches=[];
   trades.forEach((t,i)=>{
@@ -925,6 +940,7 @@ function checkPendingFills() {
    checkTpSl — Core logic with Trailing SL + BE protection
    ═══════════════════════════════════════════════════════════════ */
 function checkTpSl() {
+  return; // DISABLED — server engine (runTPSLCheck) handles TP/SL/trailing. Old code below kept for reference only.
   const trades=getTrades(); let changed=false;
   const _changedPatches=[];
   trades.forEach((t,i)=>{
@@ -1040,13 +1056,13 @@ function promptClose(id) {
   const sym=normalizeSym(t.symbol||t.pair);
   const price=livePrices[sym]||t.entryPrice;
   const tp1Banked=t.tp1Pnl||0;
-  const rem=isTP1Hit(t)?0.5:1.0;
+  const rem=isTP1Hit(t)?((t.remainingSize&&(t.size||t.amount))?t.remainingSize/(t.size||t.amount):0.7):1.0;
   const livePnl=calcPnl(t.direction, t.entryPrice, price, t.size||t.amount, t.leverage, rem);
   const totalPnl=tp1Banked+livePnl;
   document.getElementById('cmTitle').textContent='Close Position';
   document.getElementById('cmBody').innerHTML=`Close <strong>${t.pair}</strong> ${t.direction}?<br><br>
     Mark price: <strong>${fmtP(price)}</strong><br>
-    ${isTP1Hit(t)?`TP1 banked: <strong style="color:var(--green)">${fmtUSD(tp1Banked)}</strong><br>Live 50%: <strong>${fmtUSD(livePnl)}</strong><br>`:''}
+    ${isTP1Hit(t)?`TP1 banked: <strong style="color:var(--green)">${fmtUSD(tp1Banked)}</strong><br>Live remainder: <strong>${fmtUSD(livePnl)}</strong><br>`:''}
     Total P&L: <strong style="color:${totalPnl>=0?'var(--green)':'var(--red)'}">${fmtUSD(totalPnl)}</strong>
     ${totalPnl>=0&&isTP1Hit(t)?'<br><span style="color:var(--green);font-size:.82rem">✅ This will be counted as a WIN</span>':''}`;
   document.getElementById('btnCmOk').textContent='Close Position';
@@ -1064,29 +1080,26 @@ function closeConfirmModal(){ document.getElementById('closeOverlay').classList.
 function doConfirmAction(){ if(!pendingActionId) return; if(pendingAction==='close') doCloseTrade(); if(pendingAction==='cancel') doCancelOrder(); }
 
 async function doCloseTrade() {
-  const trades=getTrades(),idx=trades.findIndex(x=>x.id===pendingActionId);
-  if(idx===-1){closeConfirmModal();return;}
-  const t=trades[idx];
-  // FIX: Normalize symbol for livePrices lookup
-  const sym=normalizeSym(t.symbol||t.pair);
-  const price=livePrices[sym]||t.entryPrice;
-  const tp1Banked=t.tp1Pnl||0;
-  const rem=isTP1Hit(t)?0.5:1.0;
-  const livePnl=calcPnl(t.direction, t.entryPrice, price, t.size||t.amount, t.leverage, rem);
-  const totalPnl=tp1Banked+livePnl, totalRoe=calcRoe(totalPnl, t.amount||t.size, t.leverage);
-  const patch={status:'CLOSED',closePrice:price,closeTime:new Date().toISOString(),totalPnl,totalRoe,pnl:totalPnl,roe:totalRoe};
-  trades[idx]={...t,...patch};
-  saveTrades(trades);
-  await updateTrade(t.id, patch);
+  // FIX: closing used to PATCH the trade only — the margin was never refunded to the balance, and the
+  // pnl was computed client-side. Now the server closes it (server price, fees, refund, atomic).
+  const t=getTrades().find(x=>x.id===pendingActionId);
+  if(!t){closeConfirmModal();return;}
+  try{
+    const sym=normalizeSym(t.symbol||t.pair);
+    const r=await fetch('/api/paper/trade/'+(t._id||t.id)+'/close',{method:'PATCH',headers:authHeader(),body:JSON.stringify({closePrice:livePrices[sym]||t.entryPrice})}).then(x=>x.json());
+    if(r&&r.success===false) alert(r.error||'Close failed.');
+  }catch(_){ alert('Network error while closing.'); }
+  await refreshTradesFromServer();
   closeConfirmModal(); renderAll();
 }
 async function doCancelOrder() {
-  const trades=getTrades(),idx=trades.findIndex(x=>x.id===pendingActionId);
-  if(idx===-1){closeConfirmModal();return;}
-  const patch={status:'CANCELLED',closeTime:new Date().toISOString()};
-  trades[idx]={...trades[idx],...patch};
-  saveTrades(trades);
-  await updateTrade(trades[idx].id, patch);
+  const t=getTrades().find(x=>x.id===pendingActionId);
+  if(!t){closeConfirmModal();return;}
+  try{
+    const r=await fetch('/api/paper/trade/'+(t._id||t.id)+'/cancel',{method:'PATCH',headers:authHeader()}).then(x=>x.json());
+    if(r&&r.success===false) alert(r.error||'Cancel failed.');
+  }catch(_){ alert('Network error while cancelling.'); }
+  await refreshTradesFromServer();
   closeConfirmModal(); renderAll();
 }
 

@@ -394,11 +394,14 @@ function sanitizeCandles(klines) {
   const last = klines[klines.length - 1];
   const lastCloseTime = last && Number(last[6]);
   const closed = (lastCloseTime && lastCloseTime > Date.now()) ? klines.slice(0, -1) : klines;
-  if (closed.length < 10) return closed;
-  const closes = closed.map(k => parseFloat(k[4])).sort((a, b) => a - b);
-  const median = closes[Math.floor(closes.length / 2)];
-  if (median <= 0) return closed;
-  return closed.filter(k => Math.abs(parseFloat(k[4]) - median) / median < 0.30); // BUG FIX: 15%→30% — 15% too aggressive, removes valid volatile candles
+  // FIX: the old "drop any candle whose close is >30% from the window MEDIAN" filter deleted
+  // VALID candles in every trending market (e.g. a 100->220 daily trend lost 51 of 250 candles,
+  // including the newest ones), which corrupted RSI/EMA/ATR/structure and every backtest.
+  // Now only structurally invalid rows are dropped.
+  return closed.filter(k => {
+    const h = parseFloat(k[2]), l = parseFloat(k[3]), c = parseFloat(k[4]);
+    return Number.isFinite(h) && Number.isFinite(l) && Number.isFinite(c) && c > 0 && h >= l;
+  });
 }
 
 // ── [13] State + [11] Throttle ───────────────────────────────
@@ -409,7 +412,12 @@ const ANALYSIS_COOLDOWN = 0; // No cooldown — removed per user request
 // ── Thesis Tracking (per user per coin) ──────────────────────
 // Key: uid+':'+coin — stores previous analysis for flip detection
 const thesisState = new Map();
-let CONFLUENCE_THRESHOLD = 5; // score/10 — below this = NEUTRAL. Now admin-configurable (see SETTINGS_DEFAULTS.confluenceThreshold), this is just the fallback default.
+let CONFLUENCE_THRESHOLD = 5;
+// ── Trade-management constants (single source of truth) ──
+const ENABLE_DCA_PLAN    = false;   // DCA/averaging-down removed: it widened SL and enlarged losses
+const MAX_LEVERAGE       = 10;      // was 125x; SL is often beyond the liquidation price at high leverage
+const TP1_CLOSE_FRACTION = 0.3;     // 30% closed at TP1 (was 50%): keeps winners large enough vs the full-size losers
+const TAKER_FEE_RATE     = 0.0005;  // 0.05% per side (Binance futures taker) — applied entry+exit to paper PnL // score/10 — below this = NEUTRAL. Now admin-configurable (see SETTINGS_DEFAULTS.confluenceThreshold), this is just the fallback default.
 
 // ── STABILITY UPGRADE: periodic cache/state cleanup ──────────
 // klinesCache/priceCache entries were only ever checked for staleness on
@@ -1071,6 +1079,10 @@ const paperTradeSchema2 = new mongoose.Schema({
   riskPct:         Number,
   confluenceScore: Number,
   grade:           String,
+  // engine bookkeeping (previously silently dropped by mongoose: not in schema)
+  tp1HitAt:        Date,
+  beActive:        Boolean,
+  closeReason:     String,
 }, { timestamps:true });
 
 const paperBalanceSchema2 = new mongoose.Schema({
@@ -1101,6 +1113,7 @@ function uidQuery(uid) {
 /* GET /api/paper/trades — get all trades */
 app.get('/api/paper/trades', ptAuth, async (req, res) => {
   try {
+    await maybeRunTPSL();
     const trades = await PT.find(uidQuery(req.uid)).sort({ id:-1, openedAt:-1, createdAt:-1 }).lean();
     // Normalize: ensure both entryPrice and entry fields exist
     const normalized = trades.map(t => ({
@@ -1119,6 +1132,7 @@ app.get('/api/paper/trades', ptAuth, async (req, res) => {
 // Also expose as /api/paper-trades (some pages use this URL)
 app.get('/api/paper-trades', ptAuth, async (req, res) => {
   try {
+    await maybeRunTPSL();
     const [trades, pb] = await Promise.all([
       PT.find(uidQuery(req.uid)).sort({ id:-1, openedAt:-1, createdAt:-1 }).lean(),
       PB.findOne({ uid: req.uid }),
@@ -1157,7 +1171,7 @@ app.post('/api/paper/trades', ptAuth, async (req, res) => {
       tp1: b.tp1, tp2: b.tp2, tp3: b.tp3, sl: b.sl,
       amount:   b.amount || b.size || 0,
       size:     b.size   || b.amount || 0,
-      leverage: b.leverage || 5,
+      leverage: Math.min(Math.max(parseInt(b.leverage)||5, 1), MAX_LEVERAGE),
       notional: b.notional,
       liqPrice: b.liqPrice,
       status:   b.status || (
@@ -1184,7 +1198,7 @@ app.post('/api/paper/trade', ptAuth, async (req, res) => {
       return res.status(400).json({ success:false, error:'Invalid pair or direction.' });
 
     const entryPrice = parseFloat(b.entry || b.entryPrice) || 0;
-    const lev        = Math.min(Math.max(parseInt(b.leverage)||10, 1), 125);
+    const lev        = Math.min(Math.max(parseInt(b.leverage)||10, 1), MAX_LEVERAGE);
     const slPrice     = parseFloat(b.sl) || null;
 
     // NEW: Risk-based position sizing. If the client sends riskPct (e.g. 2
@@ -1298,7 +1312,7 @@ app.patch('/api/paper/trades/:id', ptAuth, async (req, res) => {
     const numId = parseInt(req.params.id);
     const trade = await PT.findOneAndUpdate(
       { ...uidQuery(req.uid), id: numId },
-      { $set: req.body },
+      { $set: Object.fromEntries(Object.entries(req.body || {}).filter(([k]) => ['sl','currentSl','tp1','tp2','tp3','notes'].includes(k))) }, // whitelist: clients may no longer write pnl/status/balance-affecting fields
       { new: true }
     );
     if (!trade) return res.status(404).json({ success:false, error:'Trade not found' });
@@ -1320,34 +1334,32 @@ app.patch('/api/paper/trade/:id/close', ptAuth, async (req, res) => {
     const tradeBeforeClose = await PT.findOne(filter).lean();
     if (!tradeBeforeClose) return res.status(404).json({ success:false, error:'Trade not found' });
 
-    const closePrice  = parseFloat(req.body.closePrice) || 0;
+    if (!['OPEN','TP1_HIT'].includes(tradeBeforeClose.status)) return res.status(400).json({ success:false, error:'Trade is not open.' });
+    // Use the SERVER-side live price; the client-sent price/pnl is no longer trusted (it could be forged).
+    const symForClose = normalizePair(tradeBeforeClose.pair || tradeBeforeClose.symbol);
+    const livePx      = await getLivePrice(symForClose);
+    const closePrice  = livePx || parseFloat(req.body.closePrice) || 0;
+    if (!closePrice) return res.status(502).json({ success:false, error:'Could not determine a live price. Try again.' });
     const entryPrice  = tradeBeforeClose.entryPrice || tradeBeforeClose.entry || 0;
-    // FIX: use remainingSize (not size) — for TP1_HIT trades only 50% of position remains open
+    // remainingSize = margin still open (smaller after the TP1 partial close)
     const tradeSize   = tradeBeforeClose.remainingSize || tradeBeforeClose.size || tradeBeforeClose.amount || 0;
     const leverage    = tradeBeforeClose.leverage || 1;
     const isLong      = tradeBeforeClose.direction === 'LONG';
+    const notional    = tradeSize * leverage;
+    let remainderPnl  = (isLong ? (closePrice - entryPrice) / entryPrice : (entryPrice - closePrice) / entryPrice) * notional - roundFee(notional);
+    remainderPnl      = Math.max(remainderPnl, -tradeSize); // cannot lose more than the margin
+    remainderPnl      = parseFloat(remainderPnl.toFixed(4));
+    const pnl         = parseFloat((remainderPnl + (tradeBeforeClose.tp1Pnl || 0)).toFixed(4)); // TOTAL trade pnl incl. banked TP1
+    const baseMargin  = tradeBeforeClose.size || tradeBeforeClose.amount || tradeSize || 1;
+    const roe         = parseFloat((pnl / baseMargin * 100).toFixed(2));
 
-    let pnl = parseFloat(req.body.pnl || req.body.totalPnl || 0);
-    if (!pnl && closePrice && entryPrice && tradeSize) {
-      // FIX: always derive notional from current remaining size (stored notional = original full position)
-      const notional = tradeSize * leverage;
-      pnl = isLong
-        ? (closePrice - entryPrice) / entryPrice * notional
-        : (entryPrice - closePrice) / entryPrice * notional;
-      pnl = parseFloat(pnl.toFixed(4));
-    }
-    const notionalForRoe = tradeSize * leverage;
-    const roe = notionalForRoe
-      ? parseFloat((pnl / (notionalForRoe / leverage) * 100).toFixed(2))
-      : 0;
-
-    const patch = { ...req.body, pnl, roe, status: req.body.status || 'CLOSED',
+    const patch = { status:'CLOSED', closePrice, pnl, totalPnl: pnl, roe, totalRoe: roe, closeReason:'MANUAL',
       closedAt: new Date(), closeTime: new Date().toISOString() };
-    const trade = await PT.findOneAndUpdate(filter, { $set: patch }, { new: true });
-    if (!trade) return res.status(404).json({ success:false, error:'Trade not found' });
+    const trade = await PT.findOneAndUpdate({ ...filter, status: tradeBeforeClose.status }, { $set: patch }, { new: true });
+    if (!trade) return res.status(409).json({ success:false, error:'Trade was already updated (closed by the engine?). Refresh.' });
 
-    // FIX: refund remaining margin (remainingSize), not original full size
-    if (tradeSize > 0) await PB.updateOne({ uid: req.uid }, { $inc: { balance: tradeSize + pnl } }, { upsert: true });
+    // refund remaining margin + remainder pnl (tp1Pnl was already credited when TP1 hit)
+    if (tradeSize > 0) await PB.updateOne({ uid: req.uid }, { $inc: { balance: Math.max(0, tradeSize + remainderPnl) } }, { upsert: true });
     res.json({ success:true, trade, pnl, roe });
   } catch(e) { res.status(500).json({ success:false, error:e.message }); }
 });
@@ -1362,11 +1374,13 @@ app.patch('/api/paper/trade/:id/cancel', ptAuth, async (req, res) => {
       ? { _id: req.params.id }
       : { id: numericId || 0 };
     const filter = { $and: [ uidQuery(req.uid), idFilter ] };
-    const trade = await PT.findOneAndUpdate(filter,
+    // FIX: only a still-PENDING order can be cancelled (and refunded). Previously any trade could be
+    // "cancelled" repeatedly and the margin refunded every time.
+    const trade = await PT.findOneAndUpdate({ $and: [filter, { status: { $in: ['PENDING_LONG','PENDING_SHORT'] } }] },
       { $set: { status:'CANCELLED', closedAt:new Date(), closeTime:new Date().toISOString() } },
       { new: true }
     );
-    if (!trade) return res.status(404).json({ success:false, error:'Trade not found' });
+    if (!trade) return res.status(404).json({ success:false, error:'Pending order not found (already filled, closed or cancelled).' });
     // Refund size to balance
     const size = trade.size || trade.amount || 0;
     if (size > 0) await PB.updateOne({ uid: req.uid }, { $inc: { balance: size } });
@@ -1505,7 +1519,7 @@ app.post('/api/deep-analysis', verifyToken, async (req, res) => {
     }));
   }
   function _da_ema(arr, n) {
-    if (arr.length < n) return arr.length ? [arr[arr.length-1]] : [];
+    if (arr.length < n) return []; // FIX: was returning [lastValue] -> fake EMA200 == price on young coins
     const k=2/(n+1); let v=arr.slice(0,n).reduce((a,b)=>a+b,0)/n;
     const out=[v]; for(let i=n;i<arr.length;i++){v=arr[i]*k+v*(1-k);out.push(v);} return out;
   }
@@ -1520,6 +1534,7 @@ app.post('/api/deep-analysis', verifyToken, async (req, res) => {
     return parseFloat((100-100/(1+ag/al)).toFixed(2));
   }
   function _da_macd(closes) {
+    if (closes.length < 35) return {macd:0,signal:0,histogram:0,prevHistogram:0};
     const e12=_da_ema(closes,12),e26=_da_ema(closes,26);
     const ml=e12.slice(e12.length-e26.length).map((v,i)=>v-e26[i]);
     const s9=_da_ema(ml,9);
@@ -2099,8 +2114,6 @@ Rule: If confluenceScore < ${CONFLUENCE_THRESHOLD}, set overallBias to NEUTRAL.`
 
     // NEW: ICT context — Liquidity Sweep, Premium/Discount, Kill Zone, Fib Extensions
     const ictLines = [];
-    const kz = ictData.killZone;
-    if (kz) ictLines.push(`ICT KILL ZONE: ${kz.currentUTC} — ${kz.inKillZone ? 'IN ZONE: ' + kz.activeZones.join(', ') : 'Outside kill zones (next: ' + (kz.nextZone || '—') + ')'}. ${kz.significance}`);
     const pd4h = ictData.premiumDiscount?.h4;
     const pdd1 = ictData.premiumDiscount?.d1;
     if (pd4h) ictLines.push(`PREMIUM/DISCOUNT (4H): ${pd4h.bias}`);
@@ -2131,18 +2144,6 @@ Rule: If confluenceScore < ${CONFLUENCE_THRESHOLD}, set overallBias to NEUTRAL.`
     // NEW: Breaker Blocks, Inducement, Judas Swing, Power of 3, Volume
     // Profile, VSA — all free (candles already fetched), all additive to
     // the existing ICT/SMC framework.
-    const breakers = [...(ictData.breakerBlocks?.h4 || []), ...(ictData.breakerBlocks?.h1 || [])];
-    if (breakers.length) ictLines.push(`BREAKER BLOCKS: ${breakers.map(b => `${b.type} at ${b.low}-${b.high}`).join('; ')} — a broken OB that flipped role, often a high-probability reaction zone.`);
-    const inducement1h = ictData.inducement?.h1;
-    if (inducement1h) ictLines.push(`INDUCEMENT DETECTED (1H): minor ${inducement1h.type} at ${inducement1h.minorLevel} likely swept as a trap before the larger ${inducement1h.type} at ${inducement1h.majorLevel} — the major level is the more meaningful liquidity target.`);
-    const judas = ictData.judasSwing || [];
-    if (judas.length) ictLines.push(`JUDAS SWING DETECTED: ${judas.map(j => `${j.session} session — ${j.note}`).join(' ')}`);
-    const p3 = ictData.powerOf3;
-    if (p3 && p3.phase !== 'UNKNOWN') ictLines.push(`POWER OF 3 (today's session, AMD model): currently in ${p3.phase} phase. Accumulation range: ${p3.accumulationRange.low}-${p3.accumulationRange.high}. ${p3.note}`);
-    const volProfile = ictData.volumeProfile?.h4;
-    if (volProfile) ictLines.push(`VOLUME PROFILE (4H, Point of Control): POC=${volProfile.poc} (highest-volume price — acts as a magnet), Value Area=${volProfile.valueAreaLow}-${volProfile.valueAreaHigh}.`);
-    const vsa1h = ictData.vsa?.h1;
-    if (vsa1h && vsa1h.signal !== 'NEUTRAL') ictLines.push(`VOLUME SPREAD ANALYSIS (1H): ${vsa1h.signal} — ${vsa1h.note}`);
     const ote15 = ictData.oteZone?.m15;
     const ote1h = ictData.oteZone?.h1;
     if (ote15?.inZone) ictLines.push(`OPTIMAL TRADE ENTRY (M15): price IS INSIDE the OTE zone (${ote15.zoneLow}-${ote15.zoneHigh}, ${ote15.direction}) — ICT's highest-probability entry pocket on the entry timeframe.`);
@@ -2195,7 +2196,8 @@ Rule: If confluenceScore < ${CONFLUENCE_THRESHOLD}, set overallBias to NEUTRAL.`
     const GROQ_MODEL   = (globalSettings.groq_model || 'openai/gpt-oss-120b').trim();
 
     const AI_MAX_TOKENS  = parseInt(globalSettings.gemini_max_tokens)  || 2000;
-    const AI_TEMPERATURE = parseFloat(globalSettings.gemini_temperature) ?? 0;
+    const _tmpT = parseFloat(globalSettings.gemini_temperature);
+    const AI_TEMPERATURE = Number.isFinite(_tmpT) ? _tmpT : 0; // FIX: parseFloat(undefined) is NaN, and `?? 0` never catches NaN
 
     const anyProviderReady = (geminiEnabled && GEMINI_API_KEY) || (cerebrasEnabled && cerebrasKey) || (groqEnabled && GROQ_API_KEY);
     if (!anyProviderReady) {
@@ -2223,19 +2225,13 @@ Rule: If confluenceScore < ${CONFLUENCE_THRESHOLD}, set overallBias to NEUTRAL.`
       const isLong = dir === 'LONG';
       let score = 0;
       const notes = [];
+      const lastOf = (arr) => (arr && arr.length ? arr[arr.length-1] : null);
 
-      // 1) Multi-TF EMA stack alignment (up to 2 pts)
-      const emaChecks = [
-        isLong ? price > h1Ema20[h1Ema20.length-1] : price < h1Ema20[h1Ema20.length-1],
-        isLong ? price > h1Ema50[h1Ema50.length-1] : price < h1Ema50[h1Ema50.length-1],
-        isLong ? price > h1Ema200[h1Ema200.length-1] : price < h1Ema200[h1Ema200.length-1],
-        isLong ? price > h4Ema20[h4Ema20.length-1] : price < h4Ema20[h4Ema20.length-1],
-        isLong ? price > h4Ema50[h4Ema50.length-1] : price < h4Ema50[h4Ema50.length-1],
-        isLong ? price > d1Ema200[d1Ema200.length-1] : price < d1Ema200[d1Ema200.length-1],
-      ];
-      const emaAligned = emaChecks.filter(Boolean).length;
-      score += (emaAligned / emaChecks.length) * 2;
-      notes.push(`EMA stack: ${emaAligned}/${emaChecks.length} aligned`);
+      // 1) Multi-TF EMA stack alignment (up to 2 pts). EMAs without enough history are EXCLUDED (not counted as misaligned).
+      const emaRefs = [lastOf(h1Ema20), lastOf(h1Ema50), lastOf(h1Ema200), lastOf(h4Ema20), lastOf(h4Ema50), lastOf(d1Ema200)].filter(v => v != null);
+      const emaAligned = emaRefs.filter(v => isLong ? price > v : price < v).length;
+      if (emaRefs.length) score += (emaAligned / emaRefs.length) * 2;
+      notes.push(`EMA stack: ${emaAligned}/${emaRefs.length} aligned`);
 
       // 2) Market structure (H4 + D1 BOS/CHoCH), up to 2 pts
       const structMatch = s => isLong ? (s || '').includes('BULLISH') : (s || '').includes('BEARISH');
@@ -2251,10 +2247,7 @@ Rule: If confluenceScore < ${CONFLUENCE_THRESHOLD}, set overallBias to NEUTRAL.`
       if (adxDirOk) score += (h4ADX.strength === 'VERY_STRONG' || h4ADX.strength === 'STRONG') ? 1 : 0.6;
       notes.push(`ADX H4: ${h4ADX.adx} (${h4ADX.trend}/${h4ADX.strength})`);
 
-      // 4) MACD H1 (up to 1 pt) — _da_macd().signal is the NUMERIC signal-line
-      // value here (not a 'BULLISH'/'BEARISH' string — that classification
-      // only exists in the separate trade-monitor's monMacd() helper), so
-      // direction is read from the histogram's sign instead.
+      // 4) MACD H1 (up to 1 pt)
       if ((isLong && h1MACDv.histogram > 0) || (!isLong && h1MACDv.histogram < 0)) score += 1;
 
       // 5) RSI — room to run, not already exhausted (up to 0.5 pt)
@@ -2264,30 +2257,27 @@ Rule: If confluenceScore < ${CONFLUENCE_THRESHOLD}, set overallBias to NEUTRAL.`
       // 6) Volume confirmation (up to 0.5 pt)
       if (h1Vol && h1Vol.ratio > 1.2) score += 0.5;
 
-      // 7) Open Interest signal (up to 1 pt; contrarian signals score 0, not negative — OI is noisy)
+      // 7) Open Interest signal (up to 1 pt)
       if (oiData) {
         const wantSignal = isLong ? 'BULLISH_CONTINUATION' : 'BEARISH_CONTINUATION';
         if (oiData.signal === wantSignal) score += 1;
-        else if (oiData.signal === 'SHORT_SQUEEZE' && isLong) score += 0.5; // squeeze can still favor a long entry
+        else if (oiData.signal === 'SHORT_SQUEEZE' && isLong) score += 0.5;
         else if (oiData.signal === 'LONG_LIQUIDATION' && !isLong) score += 0.5;
       }
 
-      // 8) Funding bias — penalize only when CROWDED in the same direction as the trade (up to 0.5 pt)
+      // 8) Funding — PENALTY ONLY when crowded on the trade's side (no free bonus for "not crowded")
       const crowded = (isLong && fundingBias === 'LONGS_PAYING') || (!isLong && fundingBias === 'SHORTS_PAYING');
-      if (!crowded) score += 0.5;
-      else notes.push(`Funding crowded ${fundingBias} — contrarian risk`);
+      if (crowded) { score -= 0.5; notes.push(`Funding crowded ${fundingBias} — contrarian risk (-0.5)`); }
 
-      // 9) BTC trend alignment (up to 0.5 pt) — skip for BTC itself
-      if (coin !== 'BTC' && btcCloses.length) {
+      // 9) BTC trend alignment (+0.5 aligned / -0.5 against). Skipped for BTC itself (no free credit).
+      if (coin !== 'BTC' && btcCloses.length && btcEma20.length) {
         const btcUp = btcCloses[btcCloses.length-1] > btcEma20[btcEma20.length-1];
-        if ((isLong && btcUp) || (!isLong && !btcUp)) score += 0.5;
-      } else {
-        score += 0.5; // neutral credit for BTC itself
+        score += ((isLong && btcUp) || (!isLong && !btcUp)) ? 0.5 : -0.5;
       }
 
-      // 10) ICT confluences (up to 2 pts)
+      // 10) ICT core confluences only (up to 1.5 pts): sweep, premium/discount, OTE.
+      //     Kill-zone timing and the experimental ICT extras are NOT scored (unvalidated / always-on noise).
       let ictPts = 0;
-      if (ictData?.killZone?.inKillZone) ictPts += 0.5;
       const oteHit = ictData?.oteZone?.m15?.inZone || ictData?.oteZone?.h1?.inZone;
       if (oteHit) ictPts += 0.5;
       const sweep4h = ictData?.liquiditySweep?.h4?.recentSweep;
@@ -2295,7 +2285,7 @@ Rule: If confluenceScore < ${CONFLUENCE_THRESHOLD}, set overallBias to NEUTRAL.`
       const pdZone = ictData?.premiumDiscount?.h4?.zone;
       if ((isLong && pdZone === 'DISCOUNT') || (!isLong && pdZone === 'PREMIUM')) ictPts += 0.5;
       score += ictPts;
-      notes.push(`ICT: ${ictPts}/2`);
+      notes.push(`ICT core: ${ictPts}/1.5`);
 
       return { score: Math.max(0, Math.min(10, Math.round(score * 10) / 10)), notes };
     }
@@ -2303,21 +2293,19 @@ Rule: If confluenceScore < ${CONFLUENCE_THRESHOLD}, set overallBias to NEUTRAL.`
     const prompt = `You are a professional crypto futures trader who provides institutional-grade signals. Analyze ${coin}/USDT and respond ONLY with valid JSON.
 
 
-${thesisContext}${earlyWarnText}${newsContext}${liquidityContext}${ictContext}${marketMemoryPromptBlock}${liqPromptBlock}
+${thesisContext}${earlyWarnText}${newsContext}${liquidityContext}${ictContext}${marketMemoryPromptBlock}
 
 MARKET DATA:
 - Price: $${price}
 - BTC Trend (4H EMA20): ${btcTrend}
 - Funding: ${fundingRate!=null?fundingRate.toFixed(4)+'%':'-'} (${fundingBias})
-- Long/Short Ratio: ${longShortCtx && longShortCtx.longAccount!=null ? (longShortCtx.longAccount*100).toFixed(1)+'% long / '+(longShortCtx.shortAccount*100).toFixed(1)+'% short ('+longShortCtx.skewLabel+')' : 'N/A'}
-- Fear & Greed Index: ${fearGreedCtx && fearGreedCtx.value!=null ? fearGreedCtx.value+'/100 ('+fearGreedCtx.classification+')' : 'N/A'}
 - VWAP (1H, session): ${vwapH1.current ? '$'+vwapH1.current.vwap+' — price is '+vwapH1.current.positionLabel.replace(/_/g,' ') : 'N/A'}
 - RSI: 15m=${m15RSI} | 1H=${h1RSI} | 4H=${h4RSI}
 - RSI Div: 4H=${h4Div} | 1H=${h1Div} | 15m=${m15Div}
 - MACD 1H: hist=${h1MACDv.histogram} (prev=${h1MACDv.prevHistogram})
 - MACD 15m: hist=${m15MACDv.histogram}
 - Structure: D1=${d1Struct} | 4H=${h4Struct} | 1H=${h1Struct} | 15m=${m15Struct}
-- EMA 1H: 20=$${h1Ema20[h1Ema20.length-1]?.toFixed(4)} 50=$${h1Ema50[h1Ema50.length-1]?.toFixed(4)} 200=$${h1Ema200[h1Ema200.length-1]?.toFixed(4)}
+- EMA 1H: 20=$${h1Ema20[h1Ema20.length-1]?.toFixed(4)} 50=$${h1Ema50[h1Ema50.length-1]?.toFixed(4)} 200=${h1Ema200.length ? '$'+h1Ema200[h1Ema200.length-1].toFixed(4) : 'N/A'}
 - EMA 4H: 20=$${h4Ema20[h4Ema20.length-1]?.toFixed(4)} 50=$${h4Ema50[h4Ema50.length-1]?.toFixed(4)}
 - BB 1H: upper=$${h1BB.upper} lower=$${h1BB.lower} mid=$${h1BB.middle}
 - S/R 4H: ${h4SR.join(',')}
@@ -2376,19 +2364,11 @@ RULE 5 — CONFLUENCE MINIMUM:
     +1 OB confluence (price near valid OB)  |  +1 FVG confluence
     +1 Fibonacci 61.8% confluence  |  +1 ADX > 25 (trending, not ranging)
     +1 OI signal confirms direction (BULLISH_CONTINUATION or SHORT_SQUEEZE for LONG, etc.)
-    +1 Long/Short ratio confirms (e.g. SHORT_HEAVY skew + LONG bias = contrarian squeeze setup)
-    +1 Fear & Greed extreme confirms (Extreme Fear ≤24 + LONG bias, or Extreme Greed ≥76 + SHORT bias — contrarian confirmation)
     +1 VWAP confirms (price above VWAP + LONG bias, or price below VWAP + SHORT bias — trading with the session's real average)
-    +1 Breaker Block confluence (price reacting at a breaker block in the trade direction)
-    +1 VSA confirms (e.g. NO_SUPPLY + LONG bias, or SELLING_CLIMAX exhaustion + LONG bias after a downtrend)
   - ADX RULE: if h4ADX.adx < 20 (RANGING), reduce score by 1 — range-bound markets have low follow-through
   - MULTI-TIMEFRAME RANGING RULE: if D1, 4H, AND 1H ADX are ALL below 20 (no strong trend on ANY timeframe), reduce score by an ADDITIONAL 1 — this is a genuinely choppy market where structure signals (BOS/CHoCH) are more likely to be noise/whipsaw rather than a real directional shift, regardless of which direction they point.
-  - KILL ZONE TIMING RULE: if killZone.inKillZone is false (signal generated outside London/NY session windows), reduce score by 1 — ICT philosophy treats kill-zone timing as part of a valid setup, not just informational context. A setup outside kill zones should be labeled lower-conviction / WAIT-for-kill-zone rather than a full-confidence entry.
   - OI RULE: if oiData.signal is LONG_LIQUIDATION and bias=LONG, reduce score by 1
-  - CROWDED TRADE RULE: if Long/Short ratio is LONG_HEAVY (65%+) AND bias=LONG, reduce score by 1 — you'd be adding to an already-crowded, squeeze-vulnerable side. Same logic for SHORT_HEAVY + SHORT bias.
   - VWAP EXTENSION RULE: if price is EXTENDED_ABOVE or EXTENDED_BELOW VWAP (beyond the 2nd deviation band), treat a NEW entry in that same direction with caution — mention mean-reversion risk in keyRisk.
-  - POWER OF 3 RULE: if currently in the MANIPULATION phase (see Power of 3 above), be cautious about entering in the direction of the manipulation sweep itself — the real distribution move often goes the opposite way once NY session begins.
-  - JUDAS SWING RULE: if a Judas Swing was just detected, strongly favor the REVERSAL direction it implies over the direction of the fake breakout.
   - If score < ${CONFLUENCE_THRESHOLD}: set overallBias=NEUTRAL, still provide valid numeric levels
 
 Respond with ONLY this JSON (no markdown, no explanation):
@@ -2408,7 +2388,7 @@ Respond with ONLY this JSON (no markdown, no explanation):
     "tp3": "$X.XX",
     "leverage": "5x–10x",
     "positionSize": "1–2% of capital",
-    "tradeManagement": "text describing TP1 partial close 50%, move SL to BE, trail to TP2",
+    "tradeManagement": "text describing TP1 partial close 30%, move SL to break-even (with ATR buffer), then trail the remaining 70% toward TP2",
     "reEntry": "text",
     "riskNote": "ATR-based SL distance and R:R ratios confirmation",
     "entryHigh": number,
@@ -2689,7 +2669,7 @@ Respond with ONLY this JSON (no markdown, no explanation):
     analysis.level2 = {
       structureConclusion: bullBear(h4Struct),
       dailyStructure: d1Struct,
-      dailyEMA: `EMA200=${fmtEMA(d1Ema200)} · price is ${price > d1Ema200[d1Ema200.length-1] ? 'above' : 'below'} it`,
+      dailyEMA: `EMA200=${fmtEMA(d1Ema200)} · ${d1Ema200.length ? (price > d1Ema200[d1Ema200.length-1] ? 'price is above it' : 'price is below it') : 'not enough daily history'}`,
       h4Structure: h4Struct,
       h4EMA: `20=${fmtEMA(h4Ema20)} · 50=${fmtEMA(h4Ema50)}`,
       h4Divergence: fmtDiv(h4Div),
@@ -2848,15 +2828,15 @@ Respond with ONLY this JSON (no markdown, no explanation):
         const halfSpread = (atrH1 || currentPrice * 0.005) * 0.5;
         const newEntryLow  = currentPrice - halfSpread;
         const newEntryHigh = currentPrice + halfSpread;
-        const newTp1 = isLong ? currentPrice + slDist * 1 : currentPrice - slDist * 1;
-        const newTp2 = isLong ? currentPrice + slDist * 2 : currentPrice - slDist * 2;
-        const newTp3 = isLong ? currentPrice + slDist * 3 : currentPrice - slDist * 3;
+        const newTp1 = isLong ? currentPrice + slDist * 1.5 : currentPrice - slDist * 1.5; // FIX: was 1R, which fails this validator's own 1.2R floor
+        const newTp2 = isLong ? currentPrice + slDist * 2.5 : currentPrice - slDist * 2.5;
+        const newTp3 = isLong ? currentPrice + slDist * 4 : currentPrice - slDist * 4;
         Object.assign(level5, {
           entryHigh: smartRound(newEntryHigh), entryLow: smartRound(newEntryLow), sl: smartRound(newSl),
           tp1val: smartRound(newTp1), tp2val: smartRound(newTp2), tp3val: smartRound(newTp3),
           entryZone: `$${smartRound(newEntryLow)} – $${smartRound(newEntryHigh)}`,
           stopLoss: `$${smartRound(newSl)}`, tp1: `$${smartRound(newTp1)}`, tp2: `$${smartRound(newTp2)}`, tp3: `$${smartRound(newTp3)}`,
-          riskNote: `⚠️ Auto-corrected: the AI's original levels failed validation (${warnings.join('; ')}). Replaced with an ATR-based fallback (${gradeMultiplier}×ATR4H stop for grade ${grade || 'B'}, 1R/2R/3R targets).`,
+          riskNote: `⚠️ Auto-corrected: the AI's original levels failed validation (${warnings.join('; ')}). Replaced with an ATR-based fallback (${gradeMultiplier}×ATR4H stop for grade ${grade || 'B'}, 1.5R/2.5R/4R targets).`,
         });
       }
       return { fixed: needsFix, warnings };
@@ -2898,7 +2878,7 @@ Respond with ONLY this JSON (no markdown, no explanation):
     // SL if DCA fills) — just computed once at signal time instead of
     // waiting for it to become relevant mid-trade.
     let dcaPlan = null;
-    if (analysis.level5 && h4Fib && typeof analysis.level5.sl === 'number' && typeof analysis.level5.tp1val === 'number') {
+    if (ENABLE_DCA_PLAN && analysis.level5 && h4Fib && typeof analysis.level5.sl === 'number' && typeof analysis.level5.tp1val === 'number') {
       const isLongDca = analysis.level5.direction === 'LONG';
       const fibDirectionMatches = isLongDca ? h4Fib.direction === 'BULLISH_RETRACE' : h4Fib.direction === 'BEARISH_RETRACE';
       if (fibDirectionMatches) {
@@ -3247,8 +3227,8 @@ app.post('/api/trade-monitor', verifyToken, async (req, res) => {
     } else if (tp1Hit) {
       action = 'MOVE_SL';
       slMoveTarget = entryNum;
-      reason = `TP1 ($${tp1Num}) reached! Move Stop Loss to Break-Even ($${entryNum.toFixed(4)}) to protect profit. 50% position locked in.`;
-    } else if (pullbackZone === 'DEEP' && d1ForTrade && (isLong ? rsiOversold : rsiOverbought)) {
+      reason = `TP1 ($${tp1Num}) reached! Move Stop Loss to Break-Even ($${entryNum.toFixed(4)}) to protect profit. ${Math.round(TP1_CLOSE_FRACTION*100)}% of the position is locked in.`;
+    } else if (ENABLE_DCA_PLAN && pullbackZone === 'DEEP' && d1ForTrade && (isLong ? rsiOversold : rsiOverbought)) {
       // DCA zone: 61.8% pullback + D1 intact + RSI oversold/overbought
       dcaLevel = parseFloat(fib618.toFixed(4));
       newSL = slNum ? parseFloat((isLong ? Math.min(slNum, fib786) : Math.max(slNum, fib786)).toFixed(4)) : null;
@@ -4232,26 +4212,40 @@ let _tpslRunning = false; // concurrency lock — prevents double-trigger if a c
 // their high/low, not just the ticker. limit=20 covers the same call
 // used for the break-even buffer below (Fix for BUG #4) — one API call
 // serves both purposes.
+const toMs = (v) => { if (!v) return null; const t = new Date(v).getTime(); return Number.isFinite(t) ? t : null; };
+const roundFee = (notionalClosed) => notionalClosed * TAKER_FEE_RATE * 2; // entry + exit, taker both sides
+
 async function getRecentHighLowRange(symbol) {
   try {
-    const fr = await fetchWithTimeout(`https://fapi.binance.com/fapi/v1/klines?symbol=${symbol}&interval=1m&limit=20`, { timeoutMs: 8000 }); // BUG FIX: was a bare fetch() with no timeout — dangerous here since this runs in the periodic TP/SL background loop, not just a user request
+    const fr = await fetchWithTimeout(`https://fapi.binance.com/fapi/v1/klines?symbol=${symbol}&interval=1m&limit=60`, { timeoutMs: 8000 });
     let d = null;
     if (fr.ok) { const j = await fr.json(); if (Array.isArray(j) && j.length) d = j; }
     if (!d) {
-      const sr = await fetchWithTimeout(`https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=1m&limit=20`, { timeoutMs: 8000 }); // BUG FIX: was a bare fetch() with no timeout
+      const sr = await fetchWithTimeout(`https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=1m&limit=60`, { timeoutMs: 8000 });
       if (sr.ok) { const j = await sr.json(); if (Array.isArray(j) && j.length) d = j; }
     }
     if (!d) return null;
-    // Last 3 candles (~last 2-3 min) — wide enough to fully cover the 30s
-    // poll gap with overlap, so no wick between polls can be missed.
-    const recent = d.slice(-3);
-    const recentHigh = Math.max(...recent.map(k => parseFloat(k[2])));
-    const recentLow  = Math.min(...recent.map(k => parseFloat(k[3])));
-    // Simplified average-range over all 20 candles, used as the
-    // break-even SL buffer (approximates ATR without a second API call).
-    const avgRange = d.reduce((sum, k) => sum + (parseFloat(k[2]) - parseFloat(k[3])), 0) / d.length;
-    return { recentHigh, recentLow, avgRange, lastClose: parseFloat(d[d.length - 1][4]) };
+    const candles = d.map(k => ({ t: k[0], h: parseFloat(k[2]), l: parseFloat(k[3]) }));
+    const tail = d.slice(-20);
+    const avgRange = tail.reduce((sum, k) => sum + (parseFloat(k[2]) - parseFloat(k[3])), 0) / tail.length;
+    return { candles, avgRange, lastClose: parseFloat(d[d.length - 1][4]) };
   } catch (_) { return null; }
+}
+
+// High/low of the 1-minute candles that started AFTER `sinceMs` (next full minute, so a candle
+// that began before the fill/TP1 moment can never trigger a stop or target for this trade).
+// FIX: the old code used the last 3 candles for every trade regardless of when it opened, so a
+// fresh trade could be stopped out / filled by a wick from BEFORE it existed.
+function hiLoSince(range, sinceMs, price) {
+  let hi = price, lo = price;
+  if (!range) return { hi, lo };
+  const from = Math.ceil((sinceMs || 0) / 60000) * 60000;
+  for (const c of range.candles) {
+    if (c.t < from) continue;
+    if (c.h > hi) hi = c.h;
+    if (c.l < lo) lo = c.l;
+  }
+  return { hi, lo };
 }
 
 async function runTPSLCheck() {
@@ -4263,12 +4257,11 @@ async function runTPSLCheck() {
     });
     if (!openTrades.length) return;
 
-    // FIX: Batch-fetch all unique symbols first (avoids per-trade API calls hitting rate limits)
     const uniqueSymbols = [...new Set(
       openTrades.map(t => normalizePair(t.pair || t.symbol)).filter(Boolean)
     )];
     const priceMap = {};
-    const rangeMap = {}; // NEW: { recentHigh, recentLow, avgRange, lastClose } per symbol
+    const rangeMap = {};
     await Promise.all(uniqueSymbols.map(async sym => {
       try { const p = await getLivePrice(sym); if (p) priceMap[sym] = p; } catch(_) {}
       try { const r = await getRecentHighLowRange(sym); if (r) rangeMap[sym] = r; } catch(_) {}
@@ -4280,121 +4273,139 @@ async function runTPSLCheck() {
         if (!symbol) continue;
         const price = priceMap[symbol];
         if (!price) continue;
-        const range = rangeMap[symbol]; // { recentHigh, recentLow, avgRange, lastClose } or undefined
+        const range = rangeMap[symbol];
+        const nowMs = Date.now();
 
         const isLong = trade.direction === 'LONG';
         const entry  = trade.entryPrice || trade.entry;
-
-        // FIX: Always derive notional from current remaining size (not stored original notional)
-        // trade.remainingSize is 50% after TP1 — using trade.notional here would give 2× PnL
-        const size     = trade.remainingSize || trade.size || trade.amount || 0;
+        const size     = trade.remainingSize || trade.size || trade.amount || 0; // margin still at risk
         const lev      = trade.leverage || 1;
-        const notional = size * lev; // ← always from current size
+        const notional = size * lev;
+        const gross    = (px, n) => isLong ? (px - entry) / entry * n : (entry - px) / entry * n;
 
-        // ── VERIFIED BUG FIX #3 ("Infinite Pending"): expire stale limit orders ──
-        // Previously a PENDING_LONG/PENDING_SHORT order sat forever — if price
-        // wandered off and came back hours later, it would fill against a
-        // completely stale AI thesis. Now: cancel + refund after the
-        // configured window (default 4h, admin-adjustable).
+        // Atomic state transition: only ONE worker/instance can move a trade out of `fromStatus`.
+        // (Prevents the double balance-credit that happened when two engines / two instances ran at once.)
+        const claim = (fromStatus, patch) => PT.findOneAndUpdate({ _id: trade._id, status: fromStatus }, patch, { new: false });
+
+        // ── PENDING limit orders: expiry, then fill ───────────────────────
         if (['PENDING_LONG', 'PENDING_SHORT'].includes(trade.status)) {
           const expiryHours = globalSettings.limitOrderExpiryHours || 4;
-          const ageMs = Date.now() - new Date(trade.openedAt || trade.openTime || Date.now()).getTime();
-          if (ageMs > expiryHours * 60 * 60 * 1000) {
-            await PT.findByIdAndUpdate(trade._id, {
-              status: 'CANCELLED', closedAt: new Date(), closeTime: new Date().toISOString(),
-            });
-            await PB.findOneAndUpdate({ uid: trade.uid }, { $inc: { balance: size } }, { upsert: true });
+          const placedMs = toMs(trade.openedAt) || toMs(trade.openTime) || nowMs;
+          if (nowMs - placedMs > expiryHours * 60 * 60 * 1000) {
+            const ok = await claim(trade.status, { status: 'CANCELLED', closedAt: new Date(), closeTime: new Date().toISOString() });
+            if (ok) await PB.findOneAndUpdate({ uid: trade.uid }, { $inc: { balance: size } }, { upsert: true });
             continue;
           }
-        }
-
-        // ── Fill pending limit orders ─────────────────────────────
-        // VERIFIED BUG FIX #1 ("Wick Miss"): use recent high/low, not just
-        // the ticker price, so a brief spike through the trigger/TP/SL
-        // level between 30s polls is never missed.
-        const hi = range ? range.recentHigh : price;
-        const lo = range ? range.recentLow  : price;
-
-        if (trade.status === 'PENDING_LONG' && lo <= trade.triggerPrice) {
-          await PT.findByIdAndUpdate(trade._id, { status: 'OPEN', fillTime: new Date() });
+          const { hi, lo } = hiLoSince(range, placedMs, price);
+          const filled = trade.status === 'PENDING_LONG' ? lo <= trade.triggerPrice : hi >= trade.triggerPrice;
+          if (filled) await claim(trade.status, { status: 'OPEN', fillTime: new Date().toISOString(), filledAt: new Date() });
           continue;
         }
-        if (trade.status === 'PENDING_SHORT' && hi >= trade.triggerPrice) {
-          await PT.findByIdAndUpdate(trade._id, { status: 'OPEN', fillTime: new Date() });
-          continue;
-        }
-
         if (!['OPEN','TP1_HIT'].includes(trade.status)) continue;
+
+        const isTp1State = trade.status === 'TP1_HIT';
+        const fillMs = toMs(trade.filledAt) || toMs(trade.fillTime) || toMs(trade.openedAt) || toMs(trade.openTime) || nowMs;
+        // After TP1 only candles AFTER the TP1 moment may trigger the (new) stop / TP2.
+        const sinceMs = isTp1State
+          ? (toMs(trade.tp1HitAt) || toMs(trade.tp1HitTime) || toMs(trade.updatedAt) || fillMs)
+          : fillMs;
+        const { hi, lo } = hiLoSince(range, sinceMs, price);
 
         const sl  = trade.currentSl || trade.sl;
         const tp1 = trade.tp1;
         const tp2 = trade.tp2;
+        const liq = trade.liqPrice;
+        const slHit  = !!sl  && (isLong ? lo <= sl  : hi >= sl);
+        const liqHit = !!liq && (isLong ? lo <= liq : hi >= liq);
+        const tp1Hit = !isTp1State && !!tp1 && (isLong ? hi >= tp1 : lo <= tp1);
+        const tp2Hit = !!tp2 && (isLong ? hi >= tp2 : lo <= tp2);
+        const f = TP1_CLOSE_FRACTION;
 
-        // ── TP1 — partial close 50% ───────────────────────────────
-        if (trade.status === 'OPEN' && tp1 && (isLong ? hi >= tp1 : lo <= tp1)) {
-          // FIX: use tp1 as fill price (not live price) — avoids gap-through distortion
-          const tp1Pnl = isLong ? (tp1 - entry) / entry * notional * 0.5
-                                : (entry - tp1) / entry * notional * 0.5;
-          // VERIFIED BUG FIX #4 ("Strict Break-Even"): moving SL to the exact
-          // entry price gets clipped by ordinary post-TP1 retest noise,
-          // closing otherwise-fine trades at ~0. Prefer the ATR captured at
-          // trade-open time (trade.entryAtr — the real 1H ATR from the
-          // analysis that produced this SL/TP); fall back to the live
-          // avgRange proxy, then a flat 0.15% if neither is available.
-          const beBuffer = trade.entryAtr ? trade.entryAtr * 0.5
-            : range ? range.avgRange * 0.5
-            : entry * 0.0015;
-          const bufferedBE = isLong ? entry - beBuffer : entry + beBuffer;
-          await PT.findByIdAndUpdate(trade._id, {
-            status: 'TP1_HIT',
-            tp1HitPrice: tp1,
-            tp1Pnl,
-            currentSl: bufferedBE,      // move SL to buffered break-even, not exact entry
-            beActive: true,
-            remainingSize: size * 0.5, // 50% remains open
+        // Final close of whatever margin is still open. Total pnl = remainder + (already banked tp1Pnl).
+        const finalize = async (closePx, remainderPnl, reason) => {
+          const totalPnl = remainderPnl + (trade.tp1Pnl || 0);
+          const base = trade.size || trade.amount || size || 1;
+          const ok = await claim(trade.status, {
+            status: 'CLOSED', closePrice: closePx, closedAt: new Date(), closeTime: new Date().toISOString(),
+            pnl: totalPnl, totalPnl, roe: totalPnl / base * 100, totalRoe: totalPnl / base * 100, closeReason: reason,
           });
-          const refund = size * 0.5 + tp1Pnl;
-          await PB.findOneAndUpdate({ uid: trade.uid }, { $inc: { balance: refund } }, { upsert: true });
+          if (!ok) return;
+          // never credit back more than margin + pnl, and never negative
+          await PB.findOneAndUpdate({ uid: trade.uid }, { $inc: { balance: Math.max(0, size + remainderPnl) } }, { upsert: true });
+        };
+
+        // Priority is deliberately PESSIMISTIC when several levels sit inside the same window:
+        // liquidation / stop-loss first, then targets. (Old order checked TP first, which
+        // inflated paper win-rates.)
+        const slBeyondLiq = !sl || (isLong ? sl <= liq : sl >= liq);
+        if (liqHit && (!slHit || slBeyondLiq)) {
+          await finalize(liq, -size, 'LIQUIDATED'); // whole remaining margin is lost
+          continue;
+        }
+        if (slHit) {
+          await finalize(sl, gross(sl, notional) - roundFee(notional), isTp1State ? 'SL_AFTER_TP1' : 'SL');
           continue;
         }
 
-        // ── TP2 — full close of remaining position ────────────────
-        if (tp2 && (isLong ? hi >= tp2 : lo <= tp2)) {
-          // FIX: use tp2 as fill price for PnL accuracy
-          const pnl = isLong ? (tp2 - entry) / entry * notional
-                             : (entry - tp2) / entry * notional;
-          await PT.findByIdAndUpdate(trade._id, { status: 'CLOSED', closePrice: tp2, closedAt: new Date(), pnl });
-          await PB.findOneAndUpdate({ uid: trade.uid }, { $inc: { balance: size + pnl } }, { upsert: true });
-          continue;
-        }
-
-        // ── SL — close at stop level ──────────────────────────────
-        if (sl && (isLong ? lo <= sl : hi >= sl)) {
-          // FIX: use sl as fill price (prevents gap-below SL from amplifying loss unrealistically)
-          const pnl = isLong ? (sl - entry) / entry * notional
-                             : (entry - sl) / entry * notional;
-          await PT.findByIdAndUpdate(trade._id, { status: 'CLOSED', closePrice: sl, closedAt: new Date(), pnl });
-          await PB.findOneAndUpdate({ uid: trade.uid }, { $inc: { balance: size + pnl } }, { upsert: true });
-          continue;
-        }
-
-        // ── Trailing SL — only for TP1_HIT trades ────────────────
-        if (trade.status === 'TP1_HIT') {
-          const trailOffset = Math.abs(trade.tp1 - entry) * 0.5;
-          // Use the recent high/low extreme (not just the last tick) so a
-          // favorable wick is locked in even if price has since pulled back.
-          const trailAnchor = isLong ? (range ? range.recentHigh : price) : (range ? range.recentLow : price);
-          const newTrailSL  = isLong
-            ? Math.max(entry, trailAnchor - trailOffset)  // trails up, never below BE
-            : Math.min(entry, trailAnchor + trailOffset);  // trails down, never above BE
-          if (newTrailSL !== trade.currentSl) {
-            await PT.findByIdAndUpdate(trade._id, { currentSl: newTrailSL });
+        if (tp1Hit) {
+          const closeNotional = notional * f;
+          const tp1Gross = gross(tp1, closeNotional);
+          const tp1Pnl = tp1Gross - roundFee(closeNotional);
+          if (tp2Hit) {
+            // TP1 and TP2 both traded inside the same window — settle both legs now
+            // (otherwise the TP2 touch would be lost once we move to TP1_HIT state).
+            const restNotional = notional - closeNotional;
+            const restPnl = gross(tp2, restNotional) - roundFee(restNotional);
+            await finalize(tp2, tp1Pnl + restPnl, 'TP2');
+            continue;
           }
+          // Break-even stop with an ATR noise buffer, but never wider than 0.5R so that
+          // (banked TP1 profit) + (worst-case remainder loss) stays >= 0 before fees.
+          const R = Math.abs(entry - (trade.sl || entry)) || Math.abs(tp1 - entry) / 1.5;
+          const rawBuf = trade.entryAtr ? trade.entryAtr * 0.5 : range ? range.avgRange * 0.5 : entry * 0.0015;
+          const beBuffer = Math.min(rawBuf, R * 0.5);
+          const bufferedBE = isLong ? entry - beBuffer : entry + beBuffer;
+          const ok = await claim('OPEN', {
+            status: 'TP1_HIT', tp1HitPrice: tp1, tp1Pnl, tp1HitAt: new Date(), tp1HitTime: new Date().toISOString(),
+            currentSl: bufferedBE, beActive: true, remainingSize: size * (1 - f),
+          });
+          if (ok) await PB.findOneAndUpdate({ uid: trade.uid }, { $inc: { balance: size * f + tp1Pnl } }, { upsert: true });
+          continue;
+        }
+
+        if (isTp1State && tp2Hit) {
+          await finalize(tp2, gross(tp2, notional) - roundFee(notional), 'TP2');
+          continue;
+        }
+
+        // ── Trailing SL (TP1_HIT only) — RATCHET ONLY. ───────────────────
+        // FIX: the old formula max(entry, anchor - offset) overwrote the buffered break-even with an
+        // exact-entry stop 30s after TP1 (undoing the "Strict Break-Even" fix) and trailed so tightly
+        // (0.75R) that runners were killed before TP2. Now: trail 1.5R behind the best price and only
+        // move the stop when that locks profit above entry and is better than the current stop.
+        if (isTp1State) {
+          const R = Math.abs(entry - (trade.sl || entry)) || Math.abs((tp1 || entry) - entry) / 1.5;
+          const trailOffset = R * 1.5;
+          const anchor = isLong ? hi : lo;
+          const cand = isLong ? anchor - trailOffset : anchor + trailOffset;
+          const cur = trade.currentSl;
+          const better = isLong ? (cand > entry && cand > cur) : (cand < entry && cand < cur);
+          if (better) await PT.findByIdAndUpdate(trade._id, { currentSl: cand, trailOffset });
         }
       } catch(e) { console.error('TPSLCheck trade error:', e.message); }
     }
   } catch(e) { console.error('runTPSLCheck error:', e.message); }
   finally { _tpslRunning = false; } // always release lock
+}
+
+// On Vercel there is no setInterval and vercel.json has no cron, so nothing ever ran server-side
+// (only the browser tab did, using ticker price and wrong units). The trade list endpoints now
+// trigger a throttled engine run, so trades are managed whenever anyone loads/polls them.
+let _lastTpslRun = 0;
+async function maybeRunTPSL() {
+  if (Date.now() - _lastTpslRun < 15000) return;
+  _lastTpslRun = Date.now();
+  try { await runTPSLCheck(); } catch (_) {}
 }
 
 // ── Polling endpoints (WebSocket polyfill for Vercel) ────────
@@ -4444,6 +4455,11 @@ app.get('/api/events', async (req, res) => {
 });
 
 // ── Cron endpoint — triggered by Vercel Cron or any external scheduler ──
+app.get('/api/cron/tpsl-check', async (req, res) => {
+  const auth = (req.headers.authorization || '').replace('Bearer ', '');
+  if (process.env.CRON_SECRET && auth !== process.env.CRON_SECRET) return res.status(401).json({ error: 'Unauthorized' });
+  try { await runTPSLCheck(); res.json({ success: true, ts: new Date() }); } catch (e) { res.status(500).json({ error: e.message }); }
+});
 app.post('/api/cron/tpsl-check', async (req, res) => {
   const secret = req.headers['x-cron-secret'];
   if (process.env.CRON_SECRET && secret !== process.env.CRON_SECRET) {

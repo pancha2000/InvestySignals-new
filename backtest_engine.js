@@ -145,35 +145,54 @@ function scoreToGrade(raw9) {
 // SECTION 3 — Forward simulation of one triggered signal
 // ════════════════════════════════════════════════════════════════════════
 
-function simulateTrade(candles, entryIdx, bias, entry, atr) {
-  const sl = bias === 'LONG' ? entry - atr * ATR_SL_MULTIPLIER : entry + atr * ATR_SL_MULTIPLIER;
-  const riskDist = Math.abs(entry - sl);
-  const tp1 = bias === 'LONG' ? entry + riskDist * TP1_R : entry - riskDist * TP1_R;
-  const tp2 = bias === 'LONG' ? entry + riskDist * TP2_R : entry - riskDist * TP2_R;
-  const tp3 = bias === 'LONG' ? entry + riskDist * TP3_R : entry - riskDist * TP3_R;
+// Trade management mirrors the LIVE paper-trade engine (server.js runTPSLCheck):
+//   • 30% closed at TP1 (1.5R), stop moves to break-even minus an ATR buffer (≤ 0.5R)
+//   • remaining 70% runs to TP2 (2.5R) with a ratchet-only trail 1.5R behind the best price
+//   • TP3 is informational only (the live engine does not trade it either)
+//   • taker fee 0.05% per side charged on the full notional (expressed in R)
+//   • if stop and target fall in the same candle the STOP is assumed to hit first (pessimistic)
+const TP1_CLOSE_FRACTION = 0.3;
+const TAKER_FEE_RATE = 0.0005;
 
+function simulateTrade(candles, entryIdx, bias, entry, atr) {
+  const isLong = bias === 'LONG';
+  const sl0 = isLong ? entry - atr * ATR_SL_MULTIPLIER : entry + atr * ATR_SL_MULTIPLIER;
+  const R = Math.abs(entry - sl0);
+  const tp1 = isLong ? entry + R * TP1_R : entry - R * TP1_R;
+  const tp2 = isLong ? entry + R * TP2_R : entry - R * TP2_R;
+  const tp3 = isLong ? entry + R * TP3_R : entry - R * TP3_R;
+  const feeR = (2 * TAKER_FEE_RATE * entry) / R;
+  const f = TP1_CLOSE_FRACTION;
+  const signedR = (px) => (isLong ? (px - entry) : (entry - px)) / R;
+
+  let stop = sl0, tp1Done = false, banked = 0;
   const lastIdx = Math.min(entryIdx + MAX_HOLD_BARS, candles.length - 1);
   for (let j = entryIdx + 1; j <= lastIdx; j++) {
     const { high, low } = candles[j];
-    if (bias === 'LONG') {
-      if (low <= sl) return finish('SL', sl, j);
-      if (high >= tp3) return finish('TP3', tp3, j);
-      if (high >= tp2) return finish('TP2', tp2, j);
-      if (high >= tp1) return finish('TP1', tp1, j);
-    } else {
-      if (high >= sl) return finish('SL', sl, j);
-      if (low <= tp3) return finish('TP3', tp3, j);
-      if (low <= tp2) return finish('TP2', tp2, j);
-      if (low <= tp1) return finish('TP1', tp1, j);
+    // 1) stop first (pessimistic)
+    if (isLong ? low <= stop : high >= stop) {
+      const r = banked + (tp1Done ? 1 - f : 1) * signedR(stop) - feeR;
+      return finish(tp1Done ? 'TP1' : 'SL', stop, j, r); // 'TP1' = TP1 banked, remainder stopped
+    }
+    // 2) TP1 -> partial close + buffered break-even
+    if (!tp1Done && (isLong ? high >= tp1 : low <= tp1)) {
+      tp1Done = true;
+      banked = f * TP1_R;
+      const buf = Math.min(0.5 * atr, 0.5 * R);
+      stop = isLong ? entry - buf : entry + buf;
+    }
+    // 3) TP2 (same candle as TP1 is allowed) and ratchet-only trail
+    if (tp1Done) {
+      if (isLong ? high >= tp2 : low <= tp2) return finish('TP2', tp2, j, banked + (1 - f) * TP2_R - feeR);
+      const cand = isLong ? high - 1.5 * R : low + 1.5 * R;
+      if (isLong ? (cand > entry && cand > stop) : (cand < entry && cand < stop)) stop = cand;
     }
   }
-  // Neither SL nor any TP hit within the hold window — close at the last
-  // available price (an honest "timeout", not silently dropped).
-  return finish('TIMEOUT', candles[lastIdx].close, lastIdx);
+  const closePx = candles[lastIdx].close;
+  return finish('TIMEOUT', closePx, lastIdx, banked + (tp1Done ? 1 - f : 1) * signedR(closePx) - feeR);
 
-  function finish(reason, exitPrice, exitIdx) {
-    const rMultiple = bias === 'LONG' ? (exitPrice - entry) / riskDist : (entry - exitPrice) / riskDist;
-    return { sl, tp1, tp2, tp3, exitReason: reason, exitPrice, exitIdx, rMultiple: Number(rMultiple.toFixed(3)) };
+  function finish(reason, exitPrice, exitIdx, rMultiple) {
+    return { sl: sl0, tp1, tp2, tp3, exitReason: reason, exitPrice, exitIdx, rMultiple: Number(rMultiple.toFixed(3)) };
   }
 }
 
@@ -244,8 +263,8 @@ function summarize(trades) {
   if (!trades.length) {
     return { totalTrades: 0, wins: 0, losses: 0, timeouts: 0, winRate: 0, profitFactor: 0, avgR: 0, totalR: 0, maxDrawdownR: 0, byGrade: {} };
   }
-  const wins = trades.filter((t) => t.exitReason.startsWith('TP')).length;
-  const losses = trades.filter((t) => t.exitReason === 'SL').length;
+  const wins = trades.filter((t) => t.rMultiple > 0).length;        // net of fees
+  const losses = trades.filter((t) => t.rMultiple <= 0).length;
   const timeouts = trades.filter((t) => t.exitReason === 'TIMEOUT').length;
   const grossWin = trades.filter((t) => t.rMultiple > 0).reduce((a, t) => a + t.rMultiple, 0);
   const grossLoss = Math.abs(trades.filter((t) => t.rMultiple < 0).reduce((a, t) => a + t.rMultiple, 0));
@@ -257,7 +276,7 @@ function summarize(trades) {
   const byGrade = {};
   for (const g of ['S', 'A', 'B', 'C']) {
     const gradeTrades = trades.filter((t) => t.grade === g);
-    const gradeWins = gradeTrades.filter((t) => t.exitReason.startsWith('TP')).length;
+    const gradeWins = gradeTrades.filter((t) => t.rMultiple > 0).length;
     byGrade[g] = { count: gradeTrades.length, winRate: gradeTrades.length ? Number(((gradeWins / gradeTrades.length) * 100).toFixed(1)) : 0 };
   }
 
